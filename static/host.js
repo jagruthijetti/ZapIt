@@ -1093,31 +1093,45 @@ function connectHostWebSocket(pin, onOpenAction = null) {
   };
 }
 
-function sendHostAction(action) {
-  if (action === "START_MATCH") {
-    const startBtn = document.getElementById("lobby-start-btn");
-    if (startBtn) {
-      startBtn.disabled = true;
-      startBtn.innerText = "Starting Match...";
-      setTimeout(() => {
-        if (!document.getElementById("view-lobby")?.classList.contains("hidden")) {
-          startBtn.disabled = false;
-          startBtn.innerText = "Start Match for All Participants 🚀";
-        }
-      }, 3000);
-    }
-  }
-
-  if (hostWs && hostWs.readyState === WebSocket.OPEN) {
-    hostWs.send(JSON.stringify({ action }));
-    return;
-  }
-
+async function sendHostAction(action) {
   const activePin = currentActivePin || (document.getElementById("lobby-pin")?.innerText || "").trim();
-  if (activePin && activePin !== "000000") {
+  const startBtn = document.getElementById("lobby-start-btn");
+
+  if (action === "START_MATCH" && startBtn) {
+    startBtn.disabled = true;
+    startBtn.innerText = "Starting Match...";
+  }
+
+  // 1. Send over WebSocket if open
+  if (hostWs && hostWs.readyState === WebSocket.OPEN) {
+    hostWs.send(JSON.stringify({ action, type: action }));
+  } else if (activePin && activePin !== "000000") {
     connectHostWebSocket(activePin, action);
   } else {
     alert("Room PIN not found. Please re-open the lobby from the studio.");
+    return;
+  }
+
+  // 2. Fallback check: if still stuck in lobby after 1.2s, try REST start endpoint & surface exact error
+  if (action === "START_MATCH" && activePin) {
+    setTimeout(async () => {
+      const stillInLobby = !document.getElementById("view-lobby")?.classList.contains("hidden");
+      if (!stillInLobby) return;
+
+      try {
+        await safeFetchJson(`/api/rooms/${encodeURIComponent(activePin)}/start`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+        });
+      } catch (err) {
+        console.warn("REST start fallback:", err.message);
+      } finally {
+        if (startBtn) {
+          startBtn.disabled = false;
+          startBtn.innerText = "Start Match for All Participants 🚀";
+        }
+      }
+    }, 1200);
   }
 }
 
