@@ -1,6 +1,7 @@
 let hostWs = null;
 let hostStateWatchdog = null;
 let currentActivePin = "";
+let currentHostPlayerId = "host";
 let reservedPin = null;
 let generatedQuestions = [];
 let selectedBots = new Set();
@@ -56,7 +57,10 @@ async function safeFetchJson(url, options = {}) {
     throw new Error(data.detail || "Session expired. Please sign in again.");
   }
   if (!res.ok) {
-    throw new Error(data.detail || `Request failed (HTTP ${res.status})`);
+    const detailMsg = Array.isArray(data.detail)
+      ? data.detail.map((d) => `${(d.loc || []).join(".")}: ${d.msg}`).join("; ")
+      : data.detail;
+    throw new Error(detailMsg || `Request failed (HTTP ${res.status})`);
   }
   return data;
 }
@@ -94,14 +98,12 @@ function getActiveSquads() {
 
 function resolvePlayerSquad(player, fallbackIdx = 0) {
   const squads = getActiveSquads();
-  // 1. Honor backend-provided team if available
   if (player.team) {
     const found = squads.find(
       (s) => s.id.toLowerCase() === String(player.team).toLowerCase() || s.name.toLowerCase() === String(player.team).toLowerCase()
     );
     if (found) return found;
   }
-  // 2. Otherwise use balanced round-robin assignment stored on host
   const key = getPlayerKey(player);
   if (!playerTeamAssignments.has(key)) {
     const counts = new Array(squads.length).fill(0);
@@ -734,6 +736,8 @@ async function publishQuiz() {
 
     const activePin = data.game_pin;
     currentActivePin = activePin;
+    currentHostPlayerId = data.host_id || data.player_id || "host";
+
     document.getElementById("lobby-pin").innerText = activePin;
     document.getElementById("lobby-quiz-title").innerText = title;
     document.getElementById("lobby-join-url").innerText = `${location.origin}/`;
@@ -944,153 +948,177 @@ function startHostStateWatchdog() {
   }, 2000);
 }
 
-function connectHostWebSocket(pin, onOpenAction = null) {
+function handleHostWsMessage(event, pin) {
+  const msg = JSON.parse(event.data);
+
+  if (msg.type === "ERROR") {
+    const startBtn = document.getElementById("lobby-start-btn");
+    if (startBtn) {
+      startBtn.disabled = false;
+      startBtn.innerText = "Start Match for All Participants 🚀";
+    }
+    alert(msg.message || msg.detail || "Action could not be completed.");
+    return;
+  }
+
+  if (msg.type === "LOBBY_UPDATE") {
+    renderLobbyPlayers(msg.players || [], pin);
+  }
+
+  if (msg.type === "QUESTION_START") {
+    const letters = ["A", "B", "C", "D"];
+    showView("view-question");
+    document.getElementById("q-progress").innerText = `Question ${msg.question_number} of ${msg.total_questions}`;
+    document.getElementById("host-timer-text").innerText = `${msg.time_limit}s`;
+    document.getElementById("q-marks").innerText = `${msg.max_marks} Marks`;
+    document.getElementById("q-text").innerText = msg.question;
+    document.getElementById("host-options-preview").innerHTML = (msg.options || [])
+      .map(
+        (opt, i) => `
+        <div class="p-3.5 rounded-xl bg-zinc-900/90 border border-zinc-700/80 flex items-center gap-3 text-sm">
+          <span class="w-7 h-7 rounded-lg bg-violet-600/30 border border-violet-500/40 text-violet-300 font-display font-bold flex items-center justify-center shrink-0">${letters[i]}</span>
+          <span>${escapeHtml(opt)}</span>
+        </div>
+      `
+      )
+      .join("");
+    document.getElementById("host-answer-counter").innerText = `0 / ${msg.total_participants}`;
+    document.getElementById("host-answer-bar").style.width = "0%";
+  }
+
+  if (msg.type === "TIMER_TICK") {
+    document.getElementById("host-timer-text").innerText = `${msg.remaining}s`;
+  }
+
+  if (msg.type === "ANSWER_COUNT") {
+    document.getElementById("host-answer-counter").innerText = `${msg.answered} / ${msg.total}`;
+    const pct = msg.total > 0 ? Math.round((msg.answered / msg.total) * 100) : 0;
+    document.getElementById("host-answer-bar").style.width = `${pct}%`;
+  }
+
+  if (msg.type === "AUTO_NEXT_TICK") {
+    document.getElementById("host-auto-next-label").innerText =
+      `⏭️ Auto-advancing to next question in ${msg.remaining}s...`;
+  }
+
+  if (msg.type === "ROUND_RESULT") {
+    showView("view-result");
+    document.getElementById("host-res-ref").innerText = msg.reference_answer;
+    document.getElementById("host-auto-next-label").innerText = msg.is_last_question
+      ? `🏆 Showing final podium in ${msg.auto_next_seconds}s...`
+      : `⏭️ Auto-advancing to next question in ${msg.auto_next_seconds}s...`;
+
+    const banterEl = document.getElementById("host-bot-banter");
+    if (msg.bot_banter) {
+      banterEl.innerText = msg.bot_banter;
+      banterEl.classList.remove("hidden");
+    } else {
+      banterEl.classList.add("hidden");
+    }
+
+    const roundTeamBox = document.getElementById("host-round-team-box");
+    const roundTeamList = document.getElementById("host-round-team-leaderboard");
+    if (matchMode === "team" && roundTeamBox && roundTeamList) {
+      roundTeamBox.classList.remove("hidden");
+      roundTeamList.innerHTML = renderTeamCardsHtml(computeTeamStandings(msg.leaderboard || []));
+    } else {
+      roundTeamBox?.classList.add("hidden");
+    }
+
+    document.getElementById("host-round-leaderboard").innerHTML = (msg.leaderboard || [])
+      .map((p, idx) => {
+        const teamTag =
+          matchMode === "team"
+            ? (() => {
+                const sq = resolvePlayerSquad(p, idx);
+                return `<span class="text-[11px] text-zinc-400">(${sq.icon})</span>`;
+              })()
+            : "";
+
+        return `
+          <div class="flex items-center justify-between px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm">
+            <div class="flex items-center gap-2.5">
+              <span class="font-display font-bold text-zinc-400 w-6">#${p.rank}</span>
+              <span>${p.avatar}</span>
+              <span class="font-semibold">${escapeHtml(p.name)}</span>
+              ${teamTag}
+            </div>
+            <span class="font-display font-bold text-cyan-400">${p.score} pts</span>
+          </div>
+        `;
+      })
+      .join("");
+
+    document.getElementById("host-breakdown-list").innerHTML = (msg.breakdown || [])
+      .map(
+        (row) => `
+        <div class="flex items-center justify-between px-3.5 py-2 rounded-xl bg-zinc-950 border ${
+          row.is_correct ? "border-emerald-500/30" : "border-rose-500/30"
+        } text-xs">
+          <span>${row.avatar} <strong>${escapeHtml(row.name)}</strong>: ${escapeHtml(row.submitted_answer)}</span>
+          <span class="${row.is_correct ? "text-emerald-400" : "text-rose-400"} font-bold">
+            ${row.is_correct ? "✅ Correct" : "❌ Wrong"}
+          </span>
+        </div>
+      `
+      )
+      .join("");
+  }
+
+  if (msg.type === "PODIUM") {
+    if (hostStateWatchdog) clearInterval(hostStateWatchdog);
+    renderHostPodium(msg.leaderboard || [], msg.total_questions || generatedQuestions.length);
+  }
+}
+
+function connectHostWebSocket(pin, onOpenAction = null, useAltRoute = false) {
   if (pin) currentActivePin = pin;
   if (hostWs) {
     hostWs.onclose = null;
+    hostWs.onerror = null;
     hostWs.close();
   }
+
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const tokenQuery = hostToken ? `?token=${encodeURIComponent(hostToken)}` : "";
-  hostWs = new WebSocket(`${proto}://${location.host}/ws/${encodeURIComponent(pin)}/host${tokenQuery}`);
+  const params = new URLSearchParams();
+  params.set("player_id", currentHostPlayerId || "host");
+  params.set("role", "host");
+  if (hostToken) params.set("token", hostToken);
+
+  // Primary route: /ws/{pin}/host?player_id=host&role=host&token=...
+  // Fallback route if backend uses /ws/{pin}?player_id=host&role=host
+  const wsPath = useAltRoute
+    ? `/ws/${encodeURIComponent(pin)}?${params.toString()}`
+    : `/ws/${encodeURIComponent(pin)}/host?${params.toString()}`;
+
+  let opened = false;
+  hostWs = new WebSocket(`${proto}://${location.host}${wsPath}`);
 
   hostWs.onopen = () => {
+    opened = true;
     const startBtn = document.getElementById("lobby-start-btn");
     if (startBtn) {
       startBtn.disabled = false;
       startBtn.innerText = "Start Match for All Participants 🚀";
     }
     if (onOpenAction) {
-      hostWs.send(JSON.stringify({ action: onOpenAction }));
+      hostWs.send(JSON.stringify({ action: onOpenAction, type: onOpenAction }));
     }
   };
 
-  hostWs.onerror = (err) => {
-    console.error("Host WebSocket error:", err);
-  };
-
-  hostWs.onmessage = (event) => {
-    const msg = JSON.parse(event.data);
-
-    if (msg.type === "ERROR") {
-      const startBtn = document.getElementById("lobby-start-btn");
-      if (startBtn) {
-        startBtn.disabled = false;
-        startBtn.innerText = "Start Match for All Participants 🚀";
-      }
-      alert(msg.message || msg.detail || "Action could not be completed.");
-      return;
-    }
-
-    if (msg.type === "LOBBY_UPDATE") {
-      renderLobbyPlayers(msg.players || [], pin);
-    }
-
-    if (msg.type === "QUESTION_START") {
-      const letters = ["A", "B", "C", "D"];
-      showView("view-question");
-      document.getElementById("q-progress").innerText = `Question ${msg.question_number} of ${msg.total_questions}`;
-      document.getElementById("host-timer-text").innerText = `${msg.time_limit}s`;
-      document.getElementById("q-marks").innerText = `${msg.max_marks} Marks`;
-      document.getElementById("q-text").innerText = msg.question;
-      document.getElementById("host-options-preview").innerHTML = (msg.options || [])
-        .map(
-          (opt, i) => `
-          <div class="p-3.5 rounded-xl bg-zinc-900/90 border border-zinc-700/80 flex items-center gap-3 text-sm">
-            <span class="w-7 h-7 rounded-lg bg-violet-600/30 border border-violet-500/40 text-violet-300 font-display font-bold flex items-center justify-center shrink-0">${letters[i]}</span>
-            <span>${escapeHtml(opt)}</span>
-          </div>
-        `
-        )
-        .join("");
-      document.getElementById("host-answer-counter").innerText = `0 / ${msg.total_participants}`;
-      document.getElementById("host-answer-bar").style.width = "0%";
-    }
-
-    if (msg.type === "TIMER_TICK") {
-      document.getElementById("host-timer-text").innerText = `${msg.remaining}s`;
-    }
-
-    if (msg.type === "ANSWER_COUNT") {
-      document.getElementById("host-answer-counter").innerText = `${msg.answered} / ${msg.total}`;
-      const pct = msg.total > 0 ? Math.round((msg.answered / msg.total) * 100) : 0;
-      document.getElementById("host-answer-bar").style.width = `${pct}%`;
-    }
-
-    if (msg.type === "AUTO_NEXT_TICK") {
-      document.getElementById("host-auto-next-label").innerText =
-        `⏭️ Auto-advancing to next question in ${msg.remaining}s...`;
-    }
-
-    if (msg.type === "ROUND_RESULT") {
-      showView("view-result");
-      document.getElementById("host-res-ref").innerText = msg.reference_answer;
-      document.getElementById("host-auto-next-label").innerText = msg.is_last_question
-        ? `🏆 Showing final podium in ${msg.auto_next_seconds}s...`
-        : `⏭️ Auto-advancing to next question in ${msg.auto_next_seconds}s...`;
-
-      const banterEl = document.getElementById("host-bot-banter");
-      if (msg.bot_banter) {
-        banterEl.innerText = msg.bot_banter;
-        banterEl.classList.remove("hidden");
-      } else {
-        banterEl.classList.add("hidden");
-      }
-
-      const roundTeamBox = document.getElementById("host-round-team-box");
-      const roundTeamList = document.getElementById("host-round-team-leaderboard");
-      if (matchMode === "team" && roundTeamBox && roundTeamList) {
-        roundTeamBox.classList.remove("hidden");
-        roundTeamList.innerHTML = renderTeamCardsHtml(computeTeamStandings(msg.leaderboard || []));
-      } else {
-        roundTeamBox?.classList.add("hidden");
-      }
-
-      document.getElementById("host-round-leaderboard").innerHTML = (msg.leaderboard || [])
-        .map((p, idx) => {
-          const teamTag =
-            matchMode === "team"
-              ? (() => {
-                  const sq = resolvePlayerSquad(p, idx);
-                  return `<span class="text-[11px] text-zinc-400">(${sq.icon})</span>`;
-                })()
-              : "";
-
-          return `
-            <div class="flex items-center justify-between px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm">
-              <div class="flex items-center gap-2.5">
-                <span class="font-display font-bold text-zinc-400 w-6">#${p.rank}</span>
-                <span>${p.avatar}</span>
-                <span class="font-semibold">${escapeHtml(p.name)}</span>
-                ${teamTag}
-              </div>
-              <span class="font-display font-bold text-cyan-400">${p.score} pts</span>
-            </div>
-          `;
-        })
-        .join("");
-
-      document.getElementById("host-breakdown-list").innerHTML = (msg.breakdown || [])
-        .map(
-          (row) => `
-          <div class="flex items-center justify-between px-3.5 py-2 rounded-xl bg-zinc-950 border ${
-            row.is_correct ? "border-emerald-500/30" : "border-rose-500/30"
-          } text-xs">
-            <span>${row.avatar} <strong>${escapeHtml(row.name)}</strong>: ${escapeHtml(row.submitted_answer)}</span>
-            <span class="${row.is_correct ? "text-emerald-400" : "text-rose-400"} font-bold">
-              ${row.is_correct ? "✅ Correct" : "❌ Wrong"}
-            </span>
-          </div>
-        `
-        )
-        .join("");
-    }
-
-    if (msg.type === "PODIUM") {
-      if (hostStateWatchdog) clearInterval(hostStateWatchdog);
-      renderHostPodium(msg.leaderboard || [], msg.total_questions || generatedQuestions.length);
+  hostWs.onerror = () => {
+    if (!opened && !useAltRoute) {
+      connectHostWebSocket(pin, onOpenAction, true);
     }
   };
+
+  hostWs.onclose = () => {
+    if (!opened && !useAltRoute) {
+      connectHostWebSocket(pin, onOpenAction, true);
+    }
+  };
+
+  hostWs.onmessage = (event) => handleHostWsMessage(event, pin);
 }
 
 async function sendHostAction(action) {
@@ -1102,7 +1130,6 @@ async function sendHostAction(action) {
     startBtn.innerText = "Starting Match...";
   }
 
-  // 1. Send over WebSocket if open
   if (hostWs && hostWs.readyState === WebSocket.OPEN) {
     hostWs.send(JSON.stringify({ action, type: action }));
   } else if (activePin && activePin !== "000000") {
@@ -1112,26 +1139,30 @@ async function sendHostAction(action) {
     return;
   }
 
-  // 2. Fallback check: if still stuck in lobby after 1.2s, try REST start endpoint & surface exact error
+  // Fallback: if still on lobby after 1.5s, trigger REST start endpoint with player_id query param
   if (action === "START_MATCH" && activePin) {
     setTimeout(async () => {
       const stillInLobby = !document.getElementById("view-lobby")?.classList.contains("hidden");
       if (!stillInLobby) return;
 
       try {
-        await safeFetchJson(`/api/rooms/${encodeURIComponent(activePin)}/start`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-        });
+        await safeFetchJson(
+          `/api/rooms/${encodeURIComponent(activePin)}/start?player_id=${encodeURIComponent(currentHostPlayerId || "host")}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ player_id: currentHostPlayerId || "host" }),
+          }
+        );
       } catch (err) {
-        console.warn("REST start fallback:", err.message);
+        console.warn("Start fallback response:", err.message);
       } finally {
         if (startBtn) {
           startBtn.disabled = false;
           startBtn.innerText = "Start Match for All Participants 🚀";
         }
       }
-    }, 1200);
+    }, 1500);
   }
 }
 
