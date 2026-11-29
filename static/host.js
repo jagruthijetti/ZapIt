@@ -10,6 +10,20 @@ let authMode = "login"; // "login" | "register"
 let hostToken = localStorage.getItem("zapit_host_token") || "";
 let currentHost = null;
 
+// Team Battle Mode state
+let matchMode = "solo"; // "solo" | "team"
+let teamCount = 2;
+let teamScoringRule = "avg"; // "avg" | "total"
+let playerTeamAssignments = new Map(); // playerKey -> teamIndex
+let latestLobbyPlayers = [];
+
+const SQUAD_DEFS = [
+  { id: "crimson", name: "Crimson Titans", icon: "🔴", badgeClass: "bg-rose-500/20 border-rose-500/50 text-rose-200", cardClass: "bg-rose-500/10 border-rose-500/40" },
+  { id: "cobalt", name: "Cobalt Vipers", icon: "🔵", badgeClass: "bg-sky-500/20 border-sky-500/50 text-sky-200", cardClass: "bg-sky-500/10 border-sky-500/40" },
+  { id: "emerald", name: "Emerald Falcons", icon: "🟢", badgeClass: "bg-emerald-500/20 border-emerald-500/50 text-emerald-200", cardClass: "bg-emerald-500/10 border-emerald-500/40" },
+  { id: "amber", name: "Amber Phoenix", icon: "🟡", badgeClass: "bg-amber-500/20 border-amber-500/50 text-amber-200", cardClass: "bg-amber-500/10 border-amber-500/40" },
+];
+
 const TIMER_OPTIONS = [10, 15, 20, 30, 45, 60, 90];
 
 const ALL_HOST_VIEWS = [
@@ -45,6 +59,134 @@ async function safeFetchJson(url, options = {}) {
     throw new Error(data.detail || `Request failed (HTTP ${res.status})`);
   }
   return data;
+}
+
+// ----------------- TEAM BATTLE HELPERS -----------------
+
+function setMatchMode(mode) {
+  matchMode = mode === "team" ? "team" : "solo";
+  const soloBtn = document.getElementById("mode-btn-solo");
+  const teamBtn = document.getElementById("mode-btn-team");
+  const teamPanel = document.getElementById("team-config-panel");
+
+  if (matchMode === "team") {
+    soloBtn?.classList.remove("bg-violet-600", "text-white");
+    soloBtn?.classList.add("text-zinc-400");
+    teamBtn?.classList.add("bg-cyan-600", "text-white");
+    teamBtn?.classList.remove("text-zinc-400");
+    teamPanel?.classList.remove("hidden");
+  } else {
+    teamBtn?.classList.remove("bg-cyan-600", "text-white");
+    teamBtn?.classList.add("text-zinc-400");
+    soloBtn?.classList.add("bg-violet-600", "text-white");
+    soloBtn?.classList.remove("text-zinc-400");
+    teamPanel?.classList.add("hidden");
+  }
+}
+
+function getPlayerKey(p) {
+  return String(p.player_id || p.student_id || p.name || "");
+}
+
+function getActiveSquads() {
+  return SQUAD_DEFS.slice(0, Math.max(2, Math.min(4, teamCount)));
+}
+
+function resolvePlayerSquad(player, fallbackIdx = 0) {
+  const squads = getActiveSquads();
+  // 1. Honor backend-provided team if available
+  if (player.team) {
+    const found = squads.find(
+      (s) => s.id.toLowerCase() === String(player.team).toLowerCase() || s.name.toLowerCase() === String(player.team).toLowerCase()
+    );
+    if (found) return found;
+  }
+  // 2. Otherwise use balanced round-robin assignment stored on host
+  const key = getPlayerKey(player);
+  if (!playerTeamAssignments.has(key)) {
+    const counts = new Array(squads.length).fill(0);
+    playerTeamAssignments.forEach((tIdx) => {
+      if (tIdx >= 0 && tIdx < squads.length) counts[tIdx] += 1;
+    });
+    let minIdx = fallbackIdx % squads.length;
+    for (let i = 0; i < squads.length; i++) {
+      if (counts[i] < counts[minIdx]) minIdx = i;
+    }
+    playerTeamAssignments.set(key, minIdx);
+  }
+  const assignedIdx = playerTeamAssignments.get(key) % squads.length;
+  return squads[assignedIdx];
+}
+
+function shuffleSquadAssignments() {
+  const squads = getActiveSquads();
+  const keys = Array.from(playerTeamAssignments.keys());
+  for (let i = keys.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [keys[i], keys[j]] = [keys[j], keys[i]];
+  }
+  keys.forEach((k, idx) => {
+    playerTeamAssignments.set(k, idx % squads.length);
+  });
+  renderLobbyPlayers(latestLobbyPlayers, currentActivePin);
+}
+
+function computeTeamStandings(leaderboard) {
+  const squads = getActiveSquads();
+  const stats = squads.map((sq) => ({
+    ...sq,
+    members: [],
+    totalScore: 0,
+    displayScore: 0,
+  }));
+
+  (leaderboard || []).forEach((p, idx) => {
+    const sq = resolvePlayerSquad(p, idx);
+    const bucket = stats.find((s) => s.id === sq.id) || stats[0];
+    bucket.members.push(p);
+    bucket.totalScore += Number(p.score || 0);
+  });
+
+  stats.forEach((s) => {
+    if (s.members.length === 0) {
+      s.displayScore = 0;
+    } else if (teamScoringRule === "avg") {
+      s.displayScore = Math.round(s.totalScore / s.members.length);
+    } else {
+      s.displayScore = s.totalScore;
+    }
+  });
+
+  return stats
+    .sort((a, b) => b.displayScore - a.displayScore || b.totalScore - a.totalScore)
+    .map((s, idx) => ({ ...s, rank: idx + 1 }));
+}
+
+function renderTeamCardsHtml(teamStandings) {
+  const medals = ["🥇", "🥈", "🥉", "#4"];
+  return teamStandings
+    .map((t, idx) => {
+      const medal = medals[idx] || `#${t.rank}`;
+      const memberNames = t.members.length
+        ? t.members.map((m) => escapeHtml(m.name)).join(", ")
+        : "No members yet";
+      return `
+        <div class="p-3.5 rounded-2xl border ${t.cardClass} flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2 font-bold text-sm text-white">
+              <span>${medal}</span>
+              <span>${t.icon} ${escapeHtml(t.name)}</span>
+            </div>
+            <div class="text-[11px] text-zinc-300/80 truncate mt-0.5">${memberNames}</div>
+          </div>
+          <div class="text-right shrink-0">
+            <div class="font-display font-bold text-base text-cyan-300">${t.displayScore} pts</div>
+            <div class="text-[10px] text-zinc-400 uppercase">${teamScoringRule === "avg" ? "Squad Avg" : "Total"} (${t.members.length})</div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 // ----------------- HOST AUTHENTICATION UI -----------------
@@ -338,6 +480,9 @@ async function generateQuiz() {
   const hostName = (hostEl?.value || currentHost?.name || "Instructor").trim() || "Instructor";
   const defaultTimeLimit = parseInt(timerEl?.value || "20", 10) || 20;
 
+  teamCount = parseInt(document.getElementById("team-count-select")?.value || "2", 10) || 2;
+  teamScoringRule = document.getElementById("team-scoring-select")?.value || "avg";
+
   if (title.length < 2) {
     showGenError("Please enter a Quiz Title (at least 2 characters).");
     return;
@@ -558,6 +703,11 @@ async function publishQuiz() {
   const provider = document.getElementById("quiz-provider").value;
   const hostName = (document.getElementById("host-name")?.value || currentHost?.name || "Instructor").trim() || "Instructor";
 
+  teamCount = parseInt(document.getElementById("team-count-select")?.value || "2", 10) || 2;
+  teamScoringRule = document.getElementById("team-scoring-select")?.value || "avg";
+  playerTeamAssignments.clear();
+  latestLobbyPlayers = [];
+
   const pubBtn = document.getElementById("btn-publish-quiz");
   if (pubBtn) {
     pubBtn.disabled = true;
@@ -577,6 +727,8 @@ async function publishQuiz() {
         questions: generatedQuestions,
         bots: Array.from(selectedBots),
         reserved_pin: reservedPin,
+        mode: matchMode,
+        team_count: teamCount,
       }),
     });
 
@@ -585,7 +737,24 @@ async function publishQuiz() {
     document.getElementById("lobby-pin").innerText = activePin;
     document.getElementById("lobby-quiz-title").innerText = title;
     document.getElementById("lobby-join-url").innerText = `${location.origin}/`;
+
+    const modeBadge = document.getElementById("lobby-mode-badge");
+    const shuffleBtn = document.getElementById("btn-shuffle-teams");
+    const teamsGrid = document.getElementById("lobby-teams-grid");
+
+    if (matchMode === "team") {
+      modeBadge?.classList.remove("hidden");
+      if (modeBadge) modeBadge.innerText = `🛡️ Team Battle (${teamCount} Squads)`;
+      shuffleBtn?.classList.remove("hidden");
+      teamsGrid?.classList.remove("hidden");
+    } else {
+      modeBadge?.classList.add("hidden");
+      shuffleBtn?.classList.add("hidden");
+      teamsGrid?.classList.add("hidden");
+    }
+
     renderLobbyQrCode(activePin);
+    renderLobbyPlayers([], activePin);
 
     connectHostWebSocket(activePin);
     startHostStateWatchdog();
@@ -600,20 +769,109 @@ async function publishQuiz() {
   }
 }
 
+function renderLobbyPlayers(players, pin) {
+  latestLobbyPlayers = players || [];
+  document.getElementById("lobby-player-count").innerText = `${latestLobbyPlayers.length} Joined`;
+
+  if (matchMode === "team") {
+    const squads = getActiveSquads();
+    const roster = squads.map((sq) => ({ ...sq, members: [] }));
+    latestLobbyPlayers.forEach((p, idx) => {
+      const sq = resolvePlayerSquad(p, idx);
+      const target = roster.find((r) => r.id === sq.id) || roster[0];
+      target.members.push(p);
+    });
+
+    const teamsGrid = document.getElementById("lobby-teams-grid");
+    if (teamsGrid) {
+      teamsGrid.innerHTML = roster
+        .map(
+          (sq) => `
+          <div class="p-3.5 rounded-2xl border ${sq.cardClass} space-y-2">
+            <div class="flex items-center justify-between text-xs font-bold text-white">
+              <span>${sq.icon} ${escapeHtml(sq.name)}</span>
+              <span class="px-2 py-0.5 rounded-full bg-black/30 text-[11px]">${sq.members.length}</span>
+            </div>
+            <div class="flex flex-wrap gap-1.5 min-h-[28px]">
+              ${
+                sq.members.length
+                  ? sq.members
+                      .map(
+                        (m) => `
+                        <span class="px-2.5 py-1 rounded-lg bg-zinc-950/80 border border-zinc-800 text-[11px] text-zinc-200">
+                          ${m.avatar} ${escapeHtml(m.name)}
+                        </span>
+                      `
+                      )
+                      .join("")
+                  : `<span class="text-[11px] text-zinc-400">Waiting for recruits...</span>`
+              }
+            </div>
+          </div>
+        `
+        )
+        .join("");
+    }
+  }
+
+  document.getElementById("lobby-players-list").innerHTML = latestLobbyPlayers.length
+    ? latestLobbyPlayers
+        .map((p, idx) => {
+          const teamPill =
+            matchMode === "team"
+              ? (() => {
+                  const sq = resolvePlayerSquad(p, idx);
+                  return `<span class="px-2 py-0.5 rounded-md border text-[10px] font-bold ${sq.badgeClass}">${sq.icon} ${escapeHtml(sq.name)}</span>`;
+                })()
+              : "";
+
+          return `
+            <div class="px-3.5 py-2 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center gap-2 text-xs">
+              <span class="text-base">${p.avatar}</span>
+              <span class="font-semibold text-zinc-100">${escapeHtml(p.name)}</span>
+              <span class="text-zinc-500">(${escapeHtml(p.student_id)})</span>
+              ${teamPill}
+            </div>
+          `;
+        })
+        .join("")
+    : `<p class="text-xs text-zinc-500">Waiting for participants to join with PIN ${pin}...</p>`;
+}
+
 function renderHostPodium(board, totalQ) {
   showView("view-podium");
   const rows = Array.isArray(board) ? board : [];
   const qCount = totalQ || generatedQuestions.length || 0;
   const winnerBanner = document.getElementById("host-winner-banner");
   const podiumList = document.getElementById("host-podium-list");
+  const teamBox = document.getElementById("host-podium-team-box");
+  const teamList = document.getElementById("host-podium-team-list");
+  const indivHeading = document.getElementById("host-podium-indiv-heading");
 
-  if (winnerBanner) {
-    if (rows.length > 0) {
-      const top = rows[0];
-      winnerBanner.innerText = `🥇 Winner: ${top.avatar || "🏆"} ${top.name} — ${top.score || 0} pts`;
+  if (matchMode === "team" && rows.length > 0) {
+    const teamStandings = computeTeamStandings(rows);
+    const topTeam = teamStandings[0];
+
+    if (winnerBanner && topTeam) {
+      winnerBanner.innerText = `🏆 Winning Squad: ${topTeam.icon} ${topTeam.name} — ${topTeam.displayScore} pts`;
       winnerBanner.classList.remove("hidden");
-    } else {
-      winnerBanner.classList.add("hidden");
+    }
+    teamBox?.classList.remove("hidden");
+    indivHeading?.classList.remove("hidden");
+    if (teamList) {
+      teamList.innerHTML = renderTeamCardsHtml(teamStandings);
+    }
+  } else {
+    teamBox?.classList.add("hidden");
+    indivHeading?.classList.add("hidden");
+    if (winnerBanner) {
+      if (rows.length > 0) {
+        const top = rows[0];
+        winnerBanner.innerText = `🥇 Winner: ${top.avatar || "🏆"} ${top.name} — ${top.score || 0} pts`;
+        winnerBanner.classList.remove("hidden");
+      } else {
+        winnerBanner.classList.add("hidden");
+      }
     }
   }
 
@@ -635,6 +893,14 @@ function renderHostPodium(board, totalQ) {
             const correctBadge =
               qCount > 0 ? ` • ${p.correct_count || 0}/${qCount} Correct` : "";
 
+            const teamBadge =
+              matchMode === "team"
+                ? (() => {
+                    const sq = resolvePlayerSquad(p, idx);
+                    return ` • <span class="text-cyan-300 font-semibold">${sq.icon} ${escapeHtml(sq.name)}</span>`;
+                  })()
+                : "";
+
             return `
               <div class="flex items-center justify-between px-4 py-3.5 rounded-2xl ${rowStyle}">
                 <div class="flex items-center gap-3">
@@ -642,7 +908,7 @@ function renderHostPodium(board, totalQ) {
                   <span class="text-2xl">${p.avatar || "🦊"}</span>
                   <div>
                     <div class="font-bold text-sm text-white">${escapeHtml(p.name)}</div>
-                    <div class="text-[11px] text-zinc-400">${escapeHtml(p.student_id || "")}${correctBadge}</div>
+                    <div class="text-[11px] text-zinc-400">${escapeHtml(p.student_id || "")}${correctBadge}${teamBadge}</div>
                   </div>
                 </div>
                 <div class="text-right">
@@ -657,17 +923,6 @@ function renderHostPodium(board, totalQ) {
   }
 
   if (window.confetti) confetti({ particleCount: 95, spread: 75, origin: { y: 0.6 } });
-  if (currentActivePin) {
-    loadPodiumHeatmap(currentActivePin);
-  }
-  const podiumHeatmap = document.getElementById("host-podium-heatmap");
-  if (podiumHeatmap && currentActivePin) {
-    podiumHeatmap.classList.remove("hidden");
-    podiumHeatmap.innerHTML = `<p class="text-xs text-zinc-400 text-center animate-pulse">Loading question accuracy heatmap...</p>`;
-    renderReportHeatmapInto(currentActivePin, podiumHeatmap).catch((err) => {
-      podiumHeatmap.innerHTML = `<p class="text-xs text-rose-400 text-center">Could not load heatmap: ${escapeHtml(err.message)}</p>`;
-    });
-  }
 }
 
 function startHostStateWatchdog() {
@@ -690,6 +945,7 @@ function startHostStateWatchdog() {
 }
 
 function connectHostWebSocket(pin, onOpenAction = null) {
+  if (pin) currentActivePin = pin;
   if (hostWs) {
     hostWs.onclose = null;
     hostWs.close();
@@ -699,6 +955,11 @@ function connectHostWebSocket(pin, onOpenAction = null) {
   hostWs = new WebSocket(`${proto}://${location.host}/ws/${encodeURIComponent(pin)}/host${tokenQuery}`);
 
   hostWs.onopen = () => {
+    const startBtn = document.getElementById("lobby-start-btn");
+    if (startBtn) {
+      startBtn.disabled = false;
+      startBtn.innerText = "Start Match for All Participants 🚀";
+    }
     if (onOpenAction) {
       hostWs.send(JSON.stringify({ action: onOpenAction }));
     }
@@ -712,26 +973,17 @@ function connectHostWebSocket(pin, onOpenAction = null) {
     const msg = JSON.parse(event.data);
 
     if (msg.type === "ERROR") {
+      const startBtn = document.getElementById("lobby-start-btn");
+      if (startBtn) {
+        startBtn.disabled = false;
+        startBtn.innerText = "Start Match for All Participants 🚀";
+      }
       alert(msg.message || msg.detail || "Action could not be completed.");
       return;
     }
 
     if (msg.type === "LOBBY_UPDATE") {
-      const players = msg.players || [];
-      document.getElementById("lobby-player-count").innerText = `${players.length} Joined`;
-      document.getElementById("lobby-players-list").innerHTML = players.length
-        ? players
-            .map(
-              (p) => `
-              <div class="px-3.5 py-2 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center gap-2 text-xs">
-                <span class="text-base">${p.avatar}</span>
-                <span class="font-semibold text-zinc-100">${escapeHtml(p.name)}</span>
-                <span class="text-zinc-500">(${escapeHtml(p.student_id)})</span>
-              </div>
-            `
-            )
-            .join("")
-        : `<p class="text-xs text-zinc-500">Waiting for participants to join with PIN ${pin}...</p>`;
+      renderLobbyPlayers(msg.players || [], pin);
     }
 
     if (msg.type === "QUESTION_START") {
@@ -785,19 +1037,37 @@ function connectHostWebSocket(pin, onOpenAction = null) {
         banterEl.classList.add("hidden");
       }
 
+      const roundTeamBox = document.getElementById("host-round-team-box");
+      const roundTeamList = document.getElementById("host-round-team-leaderboard");
+      if (matchMode === "team" && roundTeamBox && roundTeamList) {
+        roundTeamBox.classList.remove("hidden");
+        roundTeamList.innerHTML = renderTeamCardsHtml(computeTeamStandings(msg.leaderboard || []));
+      } else {
+        roundTeamBox?.classList.add("hidden");
+      }
+
       document.getElementById("host-round-leaderboard").innerHTML = (msg.leaderboard || [])
-        .map(
-          (p) => `
-          <div class="flex items-center justify-between px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm">
-            <div class="flex items-center gap-2.5">
-              <span class="font-display font-bold text-zinc-400 w-6">#${p.rank}</span>
-              <span>${p.avatar}</span>
-              <span class="font-semibold">${escapeHtml(p.name)}</span>
+        .map((p, idx) => {
+          const teamTag =
+            matchMode === "team"
+              ? (() => {
+                  const sq = resolvePlayerSquad(p, idx);
+                  return `<span class="text-[11px] text-zinc-400">(${sq.icon})</span>`;
+                })()
+              : "";
+
+          return `
+            <div class="flex items-center justify-between px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm">
+              <div class="flex items-center gap-2.5">
+                <span class="font-display font-bold text-zinc-400 w-6">#${p.rank}</span>
+                <span>${p.avatar}</span>
+                <span class="font-semibold">${escapeHtml(p.name)}</span>
+                ${teamTag}
+              </div>
+              <span class="font-display font-bold text-cyan-400">${p.score} pts</span>
             </div>
-            <span class="font-display font-bold text-cyan-400">${p.score} pts</span>
-          </div>
-        `
-        )
+          `;
+        })
         .join("");
 
       document.getElementById("host-breakdown-list").innerHTML = (msg.breakdown || [])
@@ -824,12 +1094,30 @@ function connectHostWebSocket(pin, onOpenAction = null) {
 }
 
 function sendHostAction(action) {
+  if (action === "START_MATCH") {
+    const startBtn = document.getElementById("lobby-start-btn");
+    if (startBtn) {
+      startBtn.disabled = true;
+      startBtn.innerText = "Starting Match...";
+      setTimeout(() => {
+        if (!document.getElementById("view-lobby")?.classList.contains("hidden")) {
+          startBtn.disabled = false;
+          startBtn.innerText = "Start Match for All Participants 🚀";
+        }
+      }, 3000);
+    }
+  }
+
   if (hostWs && hostWs.readyState === WebSocket.OPEN) {
     hostWs.send(JSON.stringify({ action }));
     return;
   }
-  if (currentActivePin) {
-    connectHostWebSocket(currentActivePin, action);
+
+  const activePin = currentActivePin || (document.getElementById("lobby-pin")?.innerText || "").trim();
+  if (activePin && activePin !== "000000") {
+    connectHostWebSocket(activePin, action);
+  } else {
+    alert("Room PIN not found. Please re-open the lobby from the studio.");
   }
 }
 
@@ -870,195 +1158,26 @@ async function loadHostHistory() {
   }
 }
 
-async function renderReportHeatmapInto(pin, targetEl) {
-  if (!targetEl || !pin) return;
-  const report = await safeFetchJson(`/api/host/reports/${encodeURIComponent(pin)}`);
-
-  const evaluations = report.evaluations || [];
-  const questions = report.room?.questions || generatedQuestions || [];
-
-  // Group evaluations by question_id
-  const qMap = new Map();
-  questions.forEach((q, idx) => {
-    const qId = q.question_id || idx + 1;
-    qMap.set(qId, {
-      question_id: qId,
-      question: q.question || `Question #${qId}`,
-      reference_answer: q.reference_answer || "",
-      total: 0,
-      correct: 0,
-    });
-  });
-
-  // Group evaluations by student for the matrix heatmap
-  const studentMap = new Map();
-
-  evaluations.forEach((ev) => {
-    const qId = ev.question_id;
-    if (!qMap.has(qId)) {
-      qMap.set(qId, {
-        question_id: qId,
-        question: `Question #${qId}`,
-        reference_answer: "",
-        total: 0,
-        correct: 0,
-      });
-    }
-    const stat = qMap.get(qId);
-    const isCorrect = Boolean(ev.is_correct ?? (ev.round_score > 0));
-    stat.total += 1;
-    if (isCorrect) stat.correct += 1;
-
-    const sKey = `${ev.student_id || ev.player_name}`;
-    if (!studentMap.has(sKey)) {
-      studentMap.set(sKey, {
-        name: ev.player_name || "Participant",
-        student_id: ev.student_id || "",
-        answers: {},
-        totalScore: 0,
-      });
-    }
-    const stu = studentMap.get(sKey);
-    stu.answers[qId] = { isCorrect, answer: ev.submitted_answer, score: ev.round_score || 0 };
-    stu.totalScore += ev.round_score || 0;
-  });
-
-  const sortedStats = Array.from(qMap.values()).sort((a, b) => a.question_id - b.question_id);
-  const sortedStudents = Array.from(studentMap.values()).sort((a, b) => b.totalScore - a.totalScore);
-
-  // 1. Build Question Accuracy Heatmap Tiles
-  const heatmapTilesHtml = sortedStats.length
-    ? sortedStats
-        .map((st) => {
-          const pct = st.total > 0 ? Math.round((st.correct / st.total) * 100) : 0;
-          let heatStyle = "bg-zinc-900 border-zinc-700 text-zinc-300";
-          let badgeLabel = "No Data";
-
-          if (st.total > 0) {
-            if (pct >= 75) {
-              heatStyle = "bg-emerald-500/25 border-emerald-400/70 text-emerald-200";
-              badgeLabel = "Mastered";
-            } else if (pct >= 45) {
-              heatStyle = "bg-amber-500/25 border-amber-400/70 text-amber-200";
-              badgeLabel = "Review";
-            } else {
-              heatStyle = "bg-rose-500/30 border-rose-500/80 text-rose-200";
-              badgeLabel = "Re-teach";
-            }
-          }
-
-          return `
-            <div class="p-3 rounded-2xl border ${heatStyle} flex flex-col justify-between gap-1.5 transition hover:scale-[1.02]"
-                 title="${escapeHtml(st.question)}">
-              <div class="flex items-center justify-between text-[11px] font-bold">
-                <span>Q${st.question_id}</span>
-                <span>${pct}%</span>
-              </div>
-              <div class="w-full h-1.5 rounded-full bg-black/40 overflow-hidden">
-                <div class="h-full bg-current" style="width: ${pct}%"></div>
-              </div>
-              <div class="text-[10px] opacity-85 truncate">${escapeHtml(st.question)}</div>
-              <div class="flex items-center justify-between text-[10px] opacity-75 pt-0.5">
-                <span>${st.correct}/${st.total} right</span>
-                <span class="uppercase font-semibold">${badgeLabel}</span>
-              </div>
-            </div>
-          `;
-        })
-        .join("")
-    : `<p class="text-xs text-zinc-500 col-span-full">No question stats recorded.</p>`;
-
-  // 2. Build Student × Question Matrix Heatmap Table
-  const matrixHeaders = sortedStats
-    .map((st) => `<th class="px-2 py-1.5 text-center font-mono text-[11px] text-zinc-400">Q${st.question_id}</th>`)
-    .join("");
-
-  const matrixRows = sortedStudents
-    .map((stu) => {
-      const cells = sortedStats
-        .map((st) => {
-          const ans = stu.answers[st.question_id];
-          if (!ans) {
-            return `<td class="p-1 text-center"><span class="inline-block w-7 h-6 leading-6 rounded-md bg-zinc-800/80 text-zinc-500 text-[10px]">—</span></td>`;
-          }
-          const cellClass = ans.isCorrect
-            ? "bg-emerald-500/30 border border-emerald-500/60 text-emerald-200"
-            : "bg-rose-500/30 border border-rose-500/60 text-rose-200";
-          const icon = ans.isCorrect ? "✓" : "✕";
-          return `
-            <td class="p-1 text-center">
-              <span title="${escapeHtml(ans.answer)} (${ans.score} pts)"
-                    class="inline-block w-7 h-6 leading-6 rounded-md font-bold text-[11px] cursor-help ${cellClass}">
-                ${icon}
-              </span>
-            </td>
-          `;
-        })
-        .join("");
-
-      return `
-        <tr class="border-t border-zinc-800/80 hover:bg-zinc-900/60">
-          <td class="px-2.5 py-1.5 text-xs font-semibold text-zinc-200 whitespace-nowrap">
-            ${escapeHtml(stu.name)}
-            <span class="text-[10px] text-zinc-500 font-normal">(${escapeHtml(stu.student_id)})</span>
-          </td>
-          ${cells}
-          <td class="px-2.5 py-1.5 text-right font-mono text-xs font-bold text-cyan-300">${stu.totalScore}</td>
-        </tr>
-      `;
-    })
-    .join("");
-
-  targetEl.innerHTML = `
-    <div class="space-y-5 max-h-[75vh] overflow-y-auto pr-1 text-left">
-      <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
-        <span>PIN: <strong class="text-cyan-300 font-mono">${escapeHtml(pin)}</strong> • Status: ${escapeHtml(report.room?.status || "")}</span>
-        <div class="flex items-center gap-3 text-[11px]">
-          <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-emerald-500/50 inline-block"></span> ≥75% Mastered</span>
-          <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-amber-500/50 inline-block"></span> 45–74% Review</span>
-          <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-rose-500/50 inline-block"></span> &lt;45% Re-teach</span>
-        </div>
-      </div>
-
-      <div>
-        <h4 class="text-xs font-bold uppercase tracking-wider text-zinc-300 mb-2">🔥 Per-Question Accuracy Heatmap</h4>
-        <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
-          ${heatmapTilesHtml}
-        </div>
-      </div>
-
-      ${
-        sortedStudents.length
-          ? `
-        <div>
-          <h4 class="text-xs font-bold uppercase tracking-wider text-zinc-300 mb-2">📊 Participant × Question Matrix (Hover cell for answer)</h4>
-          <div class="overflow-x-auto rounded-2xl border border-zinc-800 bg-zinc-950/90">
-            <table class="w-full text-left border-collapse">
-              <thead>
-                <tr class="bg-zinc-900/90">
-                  <th class="px-2.5 py-2 text-[11px] font-semibold text-zinc-400">Participant</th>
-                  ${matrixHeaders}
-                  <th class="px-2.5 py-2 text-right text-[11px] font-semibold text-cyan-300">Total</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${matrixRows}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      `
-          : ""
-      }
-    </div>
-  `;
-}
-
 async function viewMatchReport(pin) {
   try {
+    const report = await safeFetchJson(`/api/host/reports/${encodeURIComponent(pin)}`);
     const modal = document.getElementById("report-modal");
     const body = document.getElementById("report-modal-body");
-    await renderReportHeatmapInto(pin, body);
+    body.innerHTML = `
+      <div class="text-xs text-zinc-400 mb-3">Storage: ${report.storage} • Status: ${report.room.status}</div>
+      <div class="space-y-2 max-h-80 overflow-y-auto">
+        ${(report.evaluations || [])
+          .map(
+            (ev) => `
+            <div class="p-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs">
+              <strong>Q${ev.question_id} — ${escapeHtml(ev.player_name)} (${escapeHtml(ev.student_id)}):</strong>
+              ${escapeHtml(ev.submitted_answer)} • <span class="text-cyan-400">${ev.round_score} pts</span>
+            </div>
+          `
+          )
+          .join("")}
+      </div>
+    `;
     modal.classList.remove("hidden");
   } catch (err) {
     alert("Report Error: " + err.message);
@@ -1097,6 +1216,10 @@ function bindHostEventListeners() {
   document.getElementById("hub-btn-create")?.addEventListener("click", openCreateView);
   document.getElementById("hub-btn-history")?.addEventListener("click", openHistoryView);
 
+  document.getElementById("mode-btn-solo")?.addEventListener("click", () => setMatchMode("solo"));
+  document.getElementById("mode-btn-team")?.addEventListener("click", () => setMatchMode("team"));
+  document.getElementById("btn-shuffle-teams")?.addEventListener("click", shuffleSquadAssignments);
+
   document.getElementById("create-back-btn")?.addEventListener("click", () => showView("view-home"));
   document.getElementById("quiz-source")?.addEventListener("input", updateWordCount);
   document.getElementById("notes-file-input")?.addEventListener("change", handleNotesFileUpload);
@@ -1130,188 +1253,3 @@ document.addEventListener("DOMContentLoaded", () => {
   loadSystemStatus();
   restoreHostSession();
 });
-
-function buildAccuracyHeatmapHtml(report, pin) {
-  const evaluations = report.evaluations || [];
-  const questions = report.room?.questions || generatedQuestions || [];
-
-  const qMap = new Map();
-  questions.forEach((q, idx) => {
-    const qId = q.question_id || idx + 1;
-    qMap.set(qId, {
-      question_id: qId,
-      question: q.question || `Question #${qId}`,
-      total: 0,
-      correct: 0,
-    });
-  });
-
-  const studentMap = new Map();
-
-  evaluations.forEach((ev) => {
-    const qId = ev.question_id;
-    if (!qMap.has(qId)) {
-      qMap.set(qId, {
-        question_id: qId,
-        question: `Question #${qId}`,
-        total: 0,
-        correct: 0,
-      });
-    }
-    const stat = qMap.get(qId);
-    const isCorrect = Boolean(ev.is_correct ?? (ev.round_score > 0));
-    stat.total += 1;
-    if (isCorrect) stat.correct += 1;
-
-    const sKey = `${ev.student_id || ev.player_name}`;
-    if (!studentMap.has(sKey)) {
-      studentMap.set(sKey, {
-        name: ev.player_name || "Participant",
-        student_id: ev.student_id || "",
-        answers: {},
-        totalScore: 0,
-      });
-    }
-    const stu = studentMap.get(sKey);
-    stu.answers[qId] = { isCorrect, answer: ev.submitted_answer, score: ev.round_score || 0 };
-    stu.totalScore += ev.round_score || 0;
-  });
-
-  const sortedStats = Array.from(qMap.values()).sort((a, b) => a.question_id - b.question_id);
-  const sortedStudents = Array.from(studentMap.values()).sort((a, b) => b.totalScore - a.totalScore);
-
-  const heatmapTilesHtml = sortedStats.length
-    ? sortedStats
-        .map((st) => {
-          const pct = st.total > 0 ? Math.round((st.correct / st.total) * 100) : 0;
-          let heatStyle = "bg-zinc-900 border-zinc-700 text-zinc-300";
-          let badgeLabel = "No Data";
-
-          if (st.total > 0) {
-            if (pct >= 75) {
-              heatStyle = "bg-emerald-500/25 border-emerald-400/70 text-emerald-200";
-              badgeLabel = "Mastered";
-            } else if (pct >= 45) {
-              heatStyle = "bg-amber-500/25 border-amber-400/70 text-amber-200";
-              badgeLabel = "Review";
-            } else {
-              heatStyle = "bg-rose-500/30 border-rose-500/80 text-rose-200";
-              badgeLabel = "Re-teach";
-            }
-          }
-
-          return `
-            <div class="p-3 rounded-2xl border ${heatStyle} flex flex-col justify-between gap-1.5 transition hover:scale-[1.02]"
-                 title="${escapeHtml(st.question)}">
-              <div class="flex items-center justify-between text-[11px] font-bold">
-                <span>Q${st.question_id}</span>
-                <span>${pct}%</span>
-              </div>
-              <div class="w-full h-1.5 rounded-full bg-black/40 overflow-hidden">
-                <div class="h-full bg-current" style="width: ${pct}%"></div>
-              </div>
-              <div class="text-[10px] opacity-85 truncate">${escapeHtml(st.question)}</div>
-              <div class="flex items-center justify-between text-[10px] opacity-75 pt-0.5">
-                <span>${st.correct}/${st.total} right</span>
-                <span class="uppercase font-semibold">${badgeLabel}</span>
-              </div>
-            </div>
-          `;
-        })
-        .join("")
-    : `<p class="text-xs text-zinc-500 col-span-full">No question stats recorded.</p>`;
-
-  const matrixHeaders = sortedStats
-    .map((st) => `<th class="px-2 py-1.5 text-center font-mono text-[11px] text-zinc-400">Q${st.question_id}</th>`)
-    .join("");
-
-  const matrixRows = sortedStudents
-    .map((stu) => {
-      const cells = sortedStats
-        .map((st) => {
-          const ans = stu.answers[st.question_id];
-          if (!ans) {
-            return `<td class="p-1 text-center"><span class="inline-block w-7 h-6 leading-6 rounded-md bg-zinc-800/80 text-zinc-500 text-[10px]">—</span></td>`;
-          }
-          const cellClass = ans.isCorrect
-            ? "bg-emerald-500/30 border border-emerald-500/60 text-emerald-200"
-            : "bg-rose-500/30 border border-rose-500/60 text-rose-200";
-          const icon = ans.isCorrect ? "✓" : "✕";
-          return `
-            <td class="p-1 text-center">
-              <span title="${escapeHtml(ans.answer)} (${ans.score} pts)"
-                    class="inline-block w-7 h-6 leading-6 rounded-md font-bold text-[11px] cursor-help ${cellClass}">
-                ${icon}
-              </span>
-            </td>
-          `;
-        })
-        .join("");
-
-      return `
-        <tr class="border-t border-zinc-800/80 hover:bg-zinc-900/60">
-          <td class="px-2.5 py-1.5 text-xs font-semibold text-zinc-200 whitespace-nowrap">
-            ${escapeHtml(stu.name)}
-            <span class="text-[10px] text-zinc-500 font-normal">(${escapeHtml(stu.student_id)})</span>
-          </td>
-          ${cells}
-          <td class="px-2.5 py-1.5 text-right font-mono text-xs font-bold text-cyan-300">${stu.totalScore}</td>
-        </tr>
-      `;
-    })
-    .join("");
-
-  return `
-    <div class="space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
-        <h4 class="text-xs font-bold uppercase tracking-wider text-zinc-200">🔥 Per-Question Accuracy Heatmap</h4>
-        <div class="flex items-center gap-3 text-[11px]">
-          <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-emerald-500/50 inline-block"></span> ≥75% Mastered</span>
-          <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-amber-500/50 inline-block"></span> 45–74% Review</span>
-          <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-rose-500/50 inline-block"></span> &lt;45% Re-teach</span>
-        </div>
-      </div>
-
-      <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2.5">
-        ${heatmapTilesHtml}
-      </div>
-
-      ${
-        sortedStudents.length
-          ? `
-        <div>
-          <h4 class="text-xs font-bold uppercase tracking-wider text-zinc-300 mb-2">📊 Participant × Question Matrix (Hover cell for answer)</h4>
-          <div class="overflow-x-auto rounded-2xl border border-zinc-800 bg-zinc-950/90">
-            <table class="w-full text-left border-collapse">
-              <thead>
-                <tr class="bg-zinc-900/90">
-                  <th class="px-2.5 py-2 text-[11px] font-semibold text-zinc-400">Participant</th>
-                  ${matrixHeaders}
-                  <th class="px-2.5 py-2 text-right text-[11px] font-semibold text-cyan-300">Total</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${matrixRows}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      `
-          : ""
-      }
-    </div>
-  `;
-}
-
-async function loadPodiumHeatmap(pin) {
-  const container = document.getElementById("host-podium-heatmap");
-  if (!container || !pin) return;
-  container.classList.remove("hidden");
-  container.innerHTML = `<p class="text-xs text-zinc-400 text-center animate-pulse">Loading question accuracy heatmap...</p>`;
-  try {
-    const report = await safeFetchJson(`/api/host/reports/${encodeURIComponent(pin)}`);
-    container.innerHTML = buildAccuracyHeatmapHtml(report, pin);
-  } catch (err) {
-    container.innerHTML = `<p class="text-xs text-rose-400 text-center">Could not load heatmap: ${escapeHtml(err.message)}</p>`;
-  }
-}
