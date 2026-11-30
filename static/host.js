@@ -1,7 +1,6 @@
 let hostWs = null;
 let hostStateWatchdog = null;
 let currentActivePin = "";
-let currentHostPlayerId = "host";
 let reservedPin = null;
 let generatedQuestions = [];
 let selectedBots = new Set();
@@ -731,14 +730,11 @@ async function publishQuiz() {
         questions: generatedQuestions,
         bots: Array.from(selectedBots),
         reserved_pin: reservedPin,
-        mode: matchMode,
-        team_count: teamCount,
       }),
     });
 
     const activePin = data.game_pin;
     currentActivePin = activePin;
-    currentHostPlayerId = data.host_player_id || data.host_id || data.player_id || "host";
 
     document.getElementById("lobby-pin").innerText = activePin;
     document.getElementById("lobby-quiz-title").innerText = title;
@@ -760,7 +756,7 @@ async function publishQuiz() {
     }
 
     renderLobbyQrCode(activePin);
-    renderLobbyPlayers(data.players || [], activePin);
+    renderLobbyPlayers([], activePin);
 
     connectHostWebSocket(activePin);
     startHostStateWatchdog();
@@ -942,28 +938,7 @@ function startHostStateWatchdog() {
     }
     try {
       const state = await safeFetchJson(`/api/rooms/${encodeURIComponent(currentActivePin)}/state`);
-      if (state.status === "LOBBY" && Array.isArray(state.players)) {
-        renderLobbyPlayers(state.players, currentActivePin);
-      } else if (state.status === "ACTIVE" || state.status === "IN_PROGRESS" || state.status === "QUESTION") {
-        const lobbyVisible = !document.getElementById("view-lobby")?.classList.contains("hidden");
-        if (lobbyVisible && state.current_question) {
-          handleHostWsMessage(
-            {
-              data: JSON.stringify({
-                type: "QUESTION_START",
-                question_number: state.question_number || 1,
-                total_questions: state.total_questions || generatedQuestions.length,
-                time_limit: state.current_question.time_limit || 20,
-                max_marks: state.current_question.max_marks || 2,
-                question: state.current_question.question,
-                options: state.current_question.options || [],
-                total_participants: (state.players || latestLobbyPlayers).length,
-              }),
-            },
-            currentActivePin
-          );
-        }
-      } else if (state.status === "COMPLETED" && Array.isArray(state.leaderboard)) {
+      if (state.status === "COMPLETED" && Array.isArray(state.leaderboard)) {
         renderHostPodium(state.leaderboard, state.total_questions);
         clearInterval(hostStateWatchdog);
       }
@@ -980,7 +955,7 @@ function handleHostWsMessage(event, pin) {
       startBtn.disabled = false;
       startBtn.innerText = "Start Match for All Participants 🚀";
     }
-    alert(msg.message || msg.detail || "Action could not be completed.");
+    alert(msg.detail || msg.message || "Action could not be completed.");
     return;
   }
 
@@ -1099,7 +1074,7 @@ function handleHostWsMessage(event, pin) {
   }
 }
 
-function connectHostWebSocket(pin, onOpenAction = null, routeIdx = 0) {
+function connectHostWebSocket(pin, onOpenAction = null) {
   if (pin) currentActivePin = pin;
   if (hostWs) {
     hostWs.onclose = null;
@@ -1108,38 +1083,26 @@ function connectHostWebSocket(pin, onOpenAction = null, routeIdx = 0) {
   }
 
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const hostPid = currentHostPlayerId || "host";
-  const query = new URLSearchParams({ player_id: hostPid, role: "host" });
-  if (hostToken) query.set("token", hostToken);
-
-  const routes = [
-    `/ws/${encodeURIComponent(pin)}/host?${query.toString()}`,
-    `/ws/${encodeURIComponent(pin)}?${query.toString()}`,
-  ];
-
-  const wsUrl = `${proto}://${location.host}${routes[routeIdx]}`;
-  let opened = false;
-  let fallbackTriggered = false;
-
+  const wsUrl = `${proto}://${location.host}/ws/${encodeURIComponent(pin)}/host`;
   const ws = new WebSocket(wsUrl);
   hostWs = ws;
 
   ws.onopen = () => {
-    opened = true;
     const startBtn = document.getElementById("lobby-start-btn");
     if (startBtn) {
       startBtn.disabled = false;
       startBtn.innerText = "Start Match for All Participants 🚀";
     }
     if (onOpenAction) {
-      ws.send(JSON.stringify({ action: onOpenAction, player_id: hostPid }));
+      ws.send(JSON.stringify({ action: onOpenAction }));
     }
   };
 
   ws.onclose = () => {
-    if (!opened && !fallbackTriggered && routeIdx + 1 < routes.length) {
-      fallbackTriggered = true;
-      connectHostWebSocket(pin, onOpenAction, routeIdx + 1);
+    const startBtn = document.getElementById("lobby-start-btn");
+    if (startBtn) {
+      startBtn.disabled = false;
+      startBtn.innerText = "Start Match for All Participants 🚀";
     }
   };
 
@@ -1148,10 +1111,9 @@ function connectHostWebSocket(pin, onOpenAction = null, routeIdx = 0) {
 
 function sendHostAction(action) {
   const activePin = currentActivePin || (document.getElementById("lobby-pin")?.innerText || "").trim();
-  const hostPid = currentHostPlayerId || "host";
   const startBtn = document.getElementById("lobby-start-btn");
 
-  if (action === "START_MATCH" && startBtn) {
+  if (action === "START_GAME" && startBtn) {
     startBtn.disabled = true;
     startBtn.innerText = "Starting Match...";
     setTimeout(() => {
@@ -1163,12 +1125,12 @@ function sendHostAction(action) {
   }
 
   if (hostWs && hostWs.readyState === WebSocket.OPEN) {
-    hostWs.send(JSON.stringify({ action, player_id: hostPid }));
+    hostWs.send(JSON.stringify({ action }));
     return;
   }
 
   if (activePin && activePin !== "000000") {
-    connectHostWebSocket(activePin, action, 0);
+    connectHostWebSocket(activePin, action);
   } else {
     alert("Room PIN not found. Please re-open the lobby from the studio.");
   }
@@ -1287,8 +1249,8 @@ function bindHostEventListeners() {
   document.getElementById("btn-publish-quiz")?.addEventListener("click", publishQuiz);
 
   document.getElementById("btn-copy-join-link")?.addEventListener("click", copyLobbyJoinLink);
-  document.getElementById("lobby-start-btn")?.addEventListener("click", () => sendHostAction("START_MATCH"));
-  document.getElementById("q-end-early-btn")?.addEventListener("click", () => sendHostAction("END_ROUND_EARLY"));
+  document.getElementById("lobby-start-btn")?.addEventListener("click", () => sendHostAction("START_GAME"));
+  document.getElementById("q-end-early-btn")?.addEventListener("click", () => sendHostAction("END_QUESTION"));
   document.getElementById("btn-next-q")?.addEventListener("click", () => sendHostAction("NEXT_QUESTION"));
 
   document.getElementById("history-refresh-btn")?.addEventListener("click", loadHostHistory);

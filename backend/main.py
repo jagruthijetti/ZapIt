@@ -277,6 +277,9 @@ async def api_get_player_study_kit(pin: str, player_id: str):
     if not kit:
         return {"ready": False}
     return {"ready": True, "remediation_deck": kit}
+
+
+@app.get("/api/rooms/{pin}/state")
 async def api_room_state_sync(pin: str, player_id: Optional[str] = Query(default=None)):
     room = get_room(pin)
     if not room:
