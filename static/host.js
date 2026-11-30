@@ -302,6 +302,8 @@ function logoutHost() {
     hostStateWatchdog = null;
   }
   if (hostWs) {
+    hostWs.onclose = null;
+    hostWs.onerror = null;
     hostWs.close();
     hostWs = null;
   }
@@ -736,7 +738,7 @@ async function publishQuiz() {
 
     const activePin = data.game_pin;
     currentActivePin = activePin;
-    currentHostPlayerId = data.host_id || data.player_id || "host";
+    currentHostPlayerId = data.host_player_id || data.host_id || data.player_id || "host";
 
     document.getElementById("lobby-pin").innerText = activePin;
     document.getElementById("lobby-quiz-title").innerText = title;
@@ -758,7 +760,7 @@ async function publishQuiz() {
     }
 
     renderLobbyQrCode(activePin);
-    renderLobbyPlayers([], activePin);
+    renderLobbyPlayers(data.players || [], activePin);
 
     connectHostWebSocket(activePin);
     startHostStateWatchdog();
@@ -940,7 +942,28 @@ function startHostStateWatchdog() {
     }
     try {
       const state = await safeFetchJson(`/api/rooms/${encodeURIComponent(currentActivePin)}/state`);
-      if (state.status === "COMPLETED" && Array.isArray(state.leaderboard)) {
+      if (state.status === "LOBBY" && Array.isArray(state.players)) {
+        renderLobbyPlayers(state.players, currentActivePin);
+      } else if (state.status === "ACTIVE" || state.status === "IN_PROGRESS" || state.status === "QUESTION") {
+        const lobbyVisible = !document.getElementById("view-lobby")?.classList.contains("hidden");
+        if (lobbyVisible && state.current_question) {
+          handleHostWsMessage(
+            {
+              data: JSON.stringify({
+                type: "QUESTION_START",
+                question_number: state.question_number || 1,
+                total_questions: state.total_questions || generatedQuestions.length,
+                time_limit: state.current_question.time_limit || 20,
+                max_marks: state.current_question.max_marks || 2,
+                question: state.current_question.question,
+                options: state.current_question.options || [],
+                total_participants: (state.players || latestLobbyPlayers).length,
+              }),
+            },
+            currentActivePin
+          );
+        }
+      } else if (state.status === "COMPLETED" && Array.isArray(state.leaderboard)) {
         renderHostPodium(state.leaderboard, state.total_questions);
         clearInterval(hostStateWatchdog);
       }
@@ -966,6 +989,11 @@ function handleHostWsMessage(event, pin) {
   }
 
   if (msg.type === "QUESTION_START") {
+    const startBtn = document.getElementById("lobby-start-btn");
+    if (startBtn) {
+      startBtn.disabled = false;
+      startBtn.innerText = "Start Match for All Participants 🚀";
+    }
     const letters = ["A", "B", "C", "D"];
     showView("view-question");
     document.getElementById("q-progress").innerText = `Question ${msg.question_number} of ${msg.total_questions}`;
@@ -1071,7 +1099,7 @@ function handleHostWsMessage(event, pin) {
   }
 }
 
-function connectHostWebSocket(pin, onOpenAction = null, useAltRoute = false) {
+function connectHostWebSocket(pin, onOpenAction = null, routeIdx = 0) {
   if (pin) currentActivePin = pin;
   if (hostWs) {
     hostWs.onclose = null;
@@ -1080,21 +1108,23 @@ function connectHostWebSocket(pin, onOpenAction = null, useAltRoute = false) {
   }
 
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const params = new URLSearchParams();
-  params.set("player_id", currentHostPlayerId || "host");
-  params.set("role", "host");
-  if (hostToken) params.set("token", hostToken);
+  const hostPid = currentHostPlayerId || "host";
+  const query = new URLSearchParams({ player_id: hostPid, role: "host" });
+  if (hostToken) query.set("token", hostToken);
 
-  // Primary route: /ws/{pin}/host?player_id=host&role=host&token=...
-  // Fallback route if backend uses /ws/{pin}?player_id=host&role=host
-  const wsPath = useAltRoute
-    ? `/ws/${encodeURIComponent(pin)}?${params.toString()}`
-    : `/ws/${encodeURIComponent(pin)}/host?${params.toString()}`;
+  const routes = [
+    `/ws/${encodeURIComponent(pin)}/host?${query.toString()}`,
+    `/ws/${encodeURIComponent(pin)}?${query.toString()}`,
+  ];
 
+  const wsUrl = `${proto}://${location.host}${routes[routeIdx]}`;
   let opened = false;
-  hostWs = new WebSocket(`${proto}://${location.host}${wsPath}`);
+  let fallbackTriggered = false;
 
-  hostWs.onopen = () => {
+  const ws = new WebSocket(wsUrl);
+  hostWs = ws;
+
+  ws.onopen = () => {
     opened = true;
     const startBtn = document.getElementById("lobby-start-btn");
     if (startBtn) {
@@ -1102,67 +1132,45 @@ function connectHostWebSocket(pin, onOpenAction = null, useAltRoute = false) {
       startBtn.innerText = "Start Match for All Participants 🚀";
     }
     if (onOpenAction) {
-      hostWs.send(JSON.stringify({ action: onOpenAction, type: onOpenAction }));
+      ws.send(JSON.stringify({ action: onOpenAction, player_id: hostPid }));
     }
   };
 
-  hostWs.onerror = () => {
-    if (!opened && !useAltRoute) {
-      connectHostWebSocket(pin, onOpenAction, true);
+  ws.onclose = () => {
+    if (!opened && !fallbackTriggered && routeIdx + 1 < routes.length) {
+      fallbackTriggered = true;
+      connectHostWebSocket(pin, onOpenAction, routeIdx + 1);
     }
   };
 
-  hostWs.onclose = () => {
-    if (!opened && !useAltRoute) {
-      connectHostWebSocket(pin, onOpenAction, true);
-    }
-  };
-
-  hostWs.onmessage = (event) => handleHostWsMessage(event, pin);
+  ws.onmessage = (event) => handleHostWsMessage(event, pin);
 }
 
-async function sendHostAction(action) {
+function sendHostAction(action) {
   const activePin = currentActivePin || (document.getElementById("lobby-pin")?.innerText || "").trim();
+  const hostPid = currentHostPlayerId || "host";
   const startBtn = document.getElementById("lobby-start-btn");
 
   if (action === "START_MATCH" && startBtn) {
     startBtn.disabled = true;
     startBtn.innerText = "Starting Match...";
+    setTimeout(() => {
+      if (!document.getElementById("view-lobby")?.classList.contains("hidden")) {
+        startBtn.disabled = false;
+        startBtn.innerText = "Start Match for All Participants 🚀";
+      }
+    }, 3000);
   }
 
   if (hostWs && hostWs.readyState === WebSocket.OPEN) {
-    hostWs.send(JSON.stringify({ action, type: action }));
-  } else if (activePin && activePin !== "000000") {
-    connectHostWebSocket(activePin, action);
-  } else {
-    alert("Room PIN not found. Please re-open the lobby from the studio.");
+    hostWs.send(JSON.stringify({ action, player_id: hostPid }));
     return;
   }
 
-  // Fallback: if still on lobby after 1.5s, trigger REST start endpoint with player_id query param
-  if (action === "START_MATCH" && activePin) {
-    setTimeout(async () => {
-      const stillInLobby = !document.getElementById("view-lobby")?.classList.contains("hidden");
-      if (!stillInLobby) return;
-
-      try {
-        await safeFetchJson(
-          `/api/rooms/${encodeURIComponent(activePin)}/start?player_id=${encodeURIComponent(currentHostPlayerId || "host")}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ player_id: currentHostPlayerId || "host" }),
-          }
-        );
-      } catch (err) {
-        console.warn("Start fallback response:", err.message);
-      } finally {
-        if (startBtn) {
-          startBtn.disabled = false;
-          startBtn.innerText = "Start Match for All Participants 🚀";
-        }
-      }
-    }, 1500);
+  if (activePin && activePin !== "000000") {
+    connectHostWebSocket(activePin, action, 0);
+  } else {
+    alert("Room PIN not found. Please re-open the lobby from the studio.");
   }
 }
 
