@@ -1108,29 +1108,54 @@ function connectHostWebSocket(pin, onOpenAction = null) {
 
   ws.onmessage = (event) => handleHostWsMessage(event, pin);
 }
+function buildTeamAssignmentsPayload() {
+  if (matchMode !== "team") return null;
+  const assignments = {};
+  (latestLobbyPlayers || []).forEach((p, idx) => {
+    const sq = resolvePlayerSquad(p, idx);
+    const key = p.player_id || p.student_id || p.name;
+    if (key) {
+      assignments[key] = sq.id;
+    }
+  });
+  return assignments;
+}
 
 function sendHostAction(action) {
   const activePin = currentActivePin || (document.getElementById("lobby-pin")?.innerText || "").trim();
   const startBtn = document.getElementById("lobby-start-btn");
 
-  if (action === "START_GAME" && startBtn) {
-    startBtn.disabled = true;
-    startBtn.innerText = "Starting Match...";
-    setTimeout(() => {
-      if (!document.getElementById("view-lobby")?.classList.contains("hidden")) {
-        startBtn.disabled = false;
-        startBtn.innerText = "Start Match for All Participants 🚀";
-      }
-    }, 3000);
+  const payload = { action };
+  if (action === "START_GAME") {
+    payload.mode = matchMode;
+    payload.team_count = teamCount;
+    payload.team_scoring_rule = teamScoringRule;
+    payload.team_assignments = buildTeamAssignmentsPayload();
+
+    if (startBtn) {
+      startBtn.disabled = true;
+      startBtn.innerText = "Starting Match...";
+      setTimeout(() => {
+        if (!document.getElementById("view-lobby")?.classList.contains("hidden")) {
+          startBtn.disabled = false;
+          startBtn.innerText = "Start Match for All Participants 🚀";
+        }
+      }, 3000);
+    }
   }
 
   if (hostWs && hostWs.readyState === WebSocket.OPEN) {
-    hostWs.send(JSON.stringify({ action }));
+    hostWs.send(JSON.stringify(payload));
     return;
   }
 
   if (activePin && activePin !== "000000") {
-    connectHostWebSocket(activePin, action);
+    connectHostWebSocket(activePin, null);
+    setTimeout(() => {
+      if (hostWs && hostWs.readyState === WebSocket.OPEN) {
+        hostWs.send(JSON.stringify(payload));
+      }
+    }, 350);
   } else {
     alert("Room PIN not found. Please re-open the lobby from the studio.");
   }

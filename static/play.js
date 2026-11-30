@@ -303,6 +303,12 @@ function connectPlayerWebSocket(pin, name, sid) {
     }
   };
 }
+const PLAYER_SQUAD_META = {
+  crimson: { name: "Crimson Titans", icon: "🔴" },
+  cobalt: { name: "Cobalt Vipers", icon: "🔵" },
+  emerald: { name: "Emerald Falcons", icon: "🟢" },
+  amber: { name: "Amber Phoenix", icon: "🟡" },
+};
 
 function renderFinalPodium(msg) {
   showPlayerView("pview-podium");
@@ -312,11 +318,66 @@ function renderFinalPodium(msg) {
   document.getElementById("ppodium-personal-card").innerText =
     `You placed #${summary.rank || 1} of ${summary.total_players || 1} • ${summary.score || 0} pts (${summary.correct_count || 0}/${summary.total_questions || 0} Correct)`;
 
+  // Reveal Team Battle results ONLY on the final podium
+  const teamBox = document.getElementById("ppodium-team-box");
+  const winTeamEl = document.getElementById("ppodium-winning-team");
+  const yourTeamEl = document.getElementById("ppodium-your-team");
+  const teamListEl = document.getElementById("ppodium-team-list");
+
+  const isTeamMatch = msg.mode === "team" && Array.isArray(msg.team_standings) && msg.team_standings.length > 0;
+  if (teamBox && isTeamMatch) {
+    teamBox.classList.remove("hidden");
+    const winTeam = msg.winning_team || msg.team_standings[0];
+    const myTeam = msg.your_team;
+    const ruleLabel = msg.team_scoring_rule === "total" ? "Total" : "Squad Avg";
+
+    if (winTeamEl && winTeam) {
+      const won = myTeam && winTeam.id === myTeam.id;
+      winTeamEl.innerText = won
+        ? `🏆 Your Squad Won! ${winTeam.icon} ${winTeam.name} (${winTeam.display_score} pts)`
+        : `🏆 Winning Squad: ${winTeam.icon} ${winTeam.name} (${winTeam.display_score} pts)`;
+    }
+    if (yourTeamEl) {
+      yourTeamEl.innerText = myTeam
+        ? `🛡️ You were in: ${myTeam.icon} ${myTeam.name} (Rank #${myTeam.rank})`
+        : `🛡️ Team Battle`;
+    }
+    if (teamListEl) {
+      const medals = ["🥇", "🥈", "🥉", "#4"];
+      teamListEl.innerHTML = msg.team_standings
+        .map((t, idx) => {
+          const isMine = myTeam && t.id === myTeam.id;
+          const memberNames = (t.members || []).map((m) => escapeHtml(m.name)).join(", ") || "No members";
+          return `
+            <div class="p-3 rounded-xl border ${
+              isMine ? "bg-cyan-500/15 border-cyan-400/70" : "bg-zinc-950/80 border-zinc-800"
+            } flex items-center justify-between gap-2 text-xs">
+              <div class="min-w-0">
+                <div class="font-bold text-white">
+                  ${medals[idx] || `#${t.rank}`} ${t.icon} ${escapeHtml(t.name)} ${isMine ? '<span class="text-cyan-300">(Your Team)</span>' : ""}
+                </div>
+                <div class="text-[11px] text-zinc-400 truncate mt-0.5">${memberNames}</div>
+              </div>
+              <div class="text-right shrink-0">
+                <div class="font-display font-bold text-cyan-300">${t.display_score} pts</div>
+                <div class="text-[10px] text-zinc-500">${ruleLabel}</div>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+  } else {
+    teamBox?.classList.add("hidden");
+  }
+
   const medals = ["🥇", "🥈", "🥉"];
   document.getElementById("ppodium-list").innerHTML = (msg.leaderboard || [])
     .map((p, idx) => {
       const medal = medals[idx] || `#${p.rank}`;
       const isMe = p.player_id === myPlayerId;
+      const sq = isTeamMatch && p.team ? PLAYER_SQUAD_META[p.team] : null;
+      const teamTag = sq ? ` • ${sq.icon} ${escapeHtml(sq.name)}` : "";
       return `
         <div class="flex items-center justify-between px-4 py-3 rounded-2xl ${
           isMe
@@ -330,7 +391,7 @@ function renderFinalPodium(msg) {
             <span class="text-xl">${p.avatar || "🐼"}</span>
             <div>
               <div class="font-bold text-sm">${escapeHtml(p.name)} ${isMe ? "(You)" : ""}</div>
-              <div class="text-[11px] text-zinc-400">${p.correct_count || 0} correct</div>
+              <div class="text-[11px] text-zinc-400">${p.correct_count || 0} correct${teamTag}</div>
             </div>
           </div>
           <span class="font-display font-bold text-cyan-400">${p.score || 0} pts</span>

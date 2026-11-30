@@ -310,7 +310,15 @@ async def api_room_state_sync(pin: str, player_id: Optional[str] = Query(default
         )
     elif room.status == "COMPLETED":
         base["leaderboard"] = room.get_leaderboard()
-
+        base["mode"] = room.mode
+        base["team_scoring_rule"] = room.team_scoring_rule
+        if room.mode == "team":
+            team_standings = room.get_team_standings()
+            base["team_standings"] = team_standings
+            base["winning_team"] = team_standings[0] if team_standings else None
+            p = room.participants.get(player_id) if player_id else None
+            base["your_team"] = next((t for t in team_standings if p and t["id"] == p.team), None)
+            
     return base
 
 
@@ -381,6 +389,12 @@ async def ws_host_endpoint(websocket: WebSocket, pin: str):
             data = await websocket.receive_json()
             action = data.get("action")
             if action == "START_GAME" and room.status == "LOBBY":
+                room.configure_teams(
+                    mode=data.get("mode", "solo"),
+                    team_count=data.get("team_count", 2),
+                    team_scoring_rule=data.get("team_scoring_rule", "avg"),
+                    assignments=data.get("team_assignments"),
+                )
                 await start_next_question(room)
             elif action == "END_QUESTION" and room.status == "IN_PROGRESS":
                 await finish_round(room)

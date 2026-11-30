@@ -25,6 +25,14 @@ BOT_PROFILES = {
     "chaotic": {"name": "GlitchGremlin", "student_id": "BOT-03", "avatar": "👾"},
 }
 
+SQUAD_META = {
+    "crimson": {"id": "crimson", "name": "Crimson Titans", "icon": "🔴"},
+    "cobalt": {"id": "cobalt", "name": "Cobalt Vipers", "icon": "🔵"},
+    "emerald": {"id": "emerald", "name": "Emerald Falcons", "icon": "🟢"},
+    "amber": {"id": "amber", "name": "Amber Phoenix", "icon": "🟡"},
+}
+SQUAD_ORDER = ["crimson", "cobalt", "emerald", "amber"]
+
 
 @dataclass
 class Participant:
@@ -38,6 +46,7 @@ class Participant:
     score: int = 0
     streak: int = 0
     correct_count: int = 0
+    team: Optional[str] = None
     missed_questions: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -63,6 +72,9 @@ class GameRoom:
     round_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     topic_flashcards: List[Dict[str, Any]] = field(default_factory=list)
     player_study_kits: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    mode: str = "solo"
+    team_count: int = 2
+    team_scoring_rule: str = "avg"
 
     def cancel_active_tasks(self) -> None:
         if self.round_task and not self.round_task.done():
@@ -77,6 +89,43 @@ class GameRoom:
             if not t.done():
                 t.cancel()
         self.bot_tasks.clear()
+
+    def configure_teams(
+        self,
+        mode: str = "solo",
+        team_count: int = 2,
+        team_scoring_rule: str = "avg",
+        assignments: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self.mode = "team" if mode == "team" else "solo"
+        self.team_count = max(2, min(4, int(team_count or 2)))
+        self.team_scoring_rule = "total" if team_scoring_rule == "total" else "avg"
+        if self.mode != "team":
+            for p in self.participants.values():
+                p.team = None
+            return
+
+        active_ids = SQUAD_ORDER[: self.team_count]
+        clean_map = assignments or {}
+        counts = {sid: 0 for sid in active_ids}
+
+        for p in self.participants.values():
+            assigned = (
+                clean_map.get(p.player_id)
+                or clean_map.get(p.student_id)
+                or clean_map.get(p.name)
+            )
+            if assigned in active_ids:
+                p.team = assigned
+                counts[assigned] += 1
+            else:
+                p.team = None
+
+        for p in self.participants.values():
+            if not p.team:
+                target = min(active_ids, key=lambda sid: counts[sid])
+                p.team = target
+                counts[target] += 1
 
     def get_public_players(self) -> List[Dict[str, Any]]:
         return [
@@ -109,9 +158,55 @@ class GameRoom:
                     "score": p.score,
                     "correct_count": p.correct_count,
                     "streak": p.streak,
+                    "team": p.team if self.mode == "team" else None,
                 }
             )
         return board
+
+    def get_team_standings(self) -> List[Dict[str, Any]]:
+        if self.mode != "team":
+            return []
+        active_ids = SQUAD_ORDER[: max(2, min(4, self.team_count))]
+        buckets: Dict[str, Dict[str, Any]] = {}
+        for sid in active_ids:
+            meta = SQUAD_META[sid]
+            buckets[sid] = {
+                "id": sid,
+                "name": meta["name"],
+                "icon": meta["icon"],
+                "members": [],
+                "total_score": 0,
+                "display_score": 0,
+            }
+
+        for p in self.participants.values():
+            sid = p.team if p.team in buckets else active_ids[0]
+            buckets[sid]["members"].append(
+                {
+                    "player_id": p.player_id,
+                    "name": p.name,
+                    "avatar": p.avatar,
+                    "score": p.score,
+                }
+            )
+            buckets[sid]["total_score"] += p.score
+
+        standings = []
+        for sid in active_ids:
+            b = buckets[sid]
+            cnt = len(b["members"])
+            if cnt == 0:
+                b["display_score"] = 0
+            elif self.team_scoring_rule == "avg":
+                b["display_score"] = round(b["total_score"] / cnt)
+            else:
+                b["display_score"] = b["total_score"]
+            standings.append(b)
+
+        standings.sort(key=lambda s: (-s["display_score"], -s["total_score"], s["name"]))
+        for idx, s in enumerate(standings, start=1):
+            s["rank"] = idx
+        return standings
 
     async def send_to_host(self, payload: Dict[str, Any]) -> None:
         if self.host_ws is not None:
@@ -266,6 +361,14 @@ def add_human_participant(
         is_bot=False,
         ws=ws,
     )
+    if room.mode == "team":
+        active_ids = SQUAD_ORDER[: max(2, min(4, room.team_count))]
+        counts = {sid: 0 for sid in active_ids}
+        for existing_p in room.participants.values():
+            if existing_p.team in counts:
+                counts[existing_p.team] += 1
+        participant.team = min(active_ids, key=lambda sid: counts[sid])
+
     room.participants[player_id] = participant
     return participant
 
@@ -535,7 +638,7 @@ async def finish_round(room: GameRoom) -> None:
             }
         )
 
-        # Participants see ONLY their answer outcome & explanation mid-quiz
+        # Participants see ONLY their answer outcome & explanation mid-quiz (teams remain hidden)
         for p in list(room.participants.values()):
             if not p.is_bot and p.ws is not None:
                 res_info = per_player_results[p.player_id]
@@ -685,6 +788,8 @@ async def _complete_match(room: GameRoom) -> None:
     room.status = "COMPLETED"
     leaderboard = room.get_leaderboard()
     rank_map = {row["player_id"]: row["rank"] for row in leaderboard}
+    team_standings = room.get_team_standings() if room.mode == "team" else []
+    winning_team = team_standings[0] if team_standings else None
 
     # Broadcast final standings to Host immediately
     await room.send_to_host(
@@ -693,17 +798,26 @@ async def _complete_match(room: GameRoom) -> None:
             "title": room.title,
             "total_questions": len(room.questions),
             "leaderboard": leaderboard,
+            "mode": room.mode,
+            "team_standings": team_standings,
         }
     )
 
+    # Reveal team assignment and winning team to participants ONLY on final podium
     for p in list(room.participants.values()):
         if not p.is_bot and p.ws is not None:
             ready_kit = room.player_study_kits.get(p.player_id) or _build_fast_fallback_study_kit(room, p)
+            my_team = next((t for t in team_standings if t["id"] == p.team), None) if room.mode == "team" else None
             try:
                 await p.ws.send_json(
                     {
                         "type": "PODIUM",
                         "title": room.title,
+                        "mode": room.mode,
+                        "team_scoring_rule": room.team_scoring_rule,
+                        "team_standings": team_standings,
+                        "winning_team": winning_team,
+                        "your_team": my_team,
                         "leaderboard": leaderboard,
                         "your_summary": {
                             "rank": rank_map.get(p.player_id, 1),
